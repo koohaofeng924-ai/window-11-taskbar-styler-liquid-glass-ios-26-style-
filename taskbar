@@ -1,0 +1,1884 @@
+// ==WindhawkMod==
+// @id              taskbar-liquid-glass
+// @name            Taskbar Liquid Glass
+// @description     144Hz auto-sizing macOS Liquid Glass capsule with instant app open/close sync.
+// @version         1.0.0
+// @author          AlexVishnevsky
+// @github          https://github.com/AlexVishnevsky
+// @include         explorer.exe
+// @architecture    x86-64
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lwindowsapp -luuid -luser32 -lgdi32 -ldwmapi -ld3d11 -ld2d1 -ldcomp -limm32
+// ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Taskbar Liquid Glass (v1.0.0 Instant Auto-Size & 144Hz Sync Edition)
+
+- Instant SHELLHOOK + Win32 event wake-up so opening or closing apps resizes the glass capsule immediately.
+- Freeze-lock during Taskbar Dock Animation hover magnification.
+- Lock-free 144Hz/250Hz show & hide tracking so fast hover-flicks never trail behind apps.
+- Authentic Apple Liquid Glass optics: corner-weighted quartic refraction, ~9% neutral crystal tint, 145% vibrancy boost, and a 0.75px specular hairline rim.
+*/
+// ==/WindhawkModReadme==
+
+// ==WindhawkModSettings==
+/*
+- autoFitApps: true
+  $name: "Auto-Size Capsule to Open Apps"
+  $description: "Automatically expands and shrinks the Liquid Glass pill as you open or close apps."
+- sidePadding: 8
+  $name: "Left/Right Dock Padding Around Apps (px)"
+  $description: "Extra breathing room on the left and right ends of your outer app icons."
+- pillWidth: 550
+  $name: "Fallback Pill Width (px)"
+  $description: "Used only before apps load or if Auto-Size is turned off."
+- horizontalOffset: 0
+  $name: "Horizontal Fine-Tune Offset (px)"
+  $description: "Optional left (negative) or right (positive) nudge."
+- pillCornerRadius: 30
+  $name: "Capsule Corner Radius (px)"
+  $description: "30 keeps ends semicircular even on a +25% taller (60px) taskbar."
+- refractionStrength: 76
+  $name: "Refraction Strength (px)"
+  $description: "Optical light-bending strength concentrated at the curved capsule corners."
+- glassBezel: 14
+  $name: "Curved Rim Width (px)"
+  $description: "Thickness of the refracting meniscus lip."
+- frostBlur: 3
+  $name: "Glass Blur (px)"
+  $description: "Keep low (2-4) for crisp macOS Liquid Glass optics."
+- vibrancyBoost: 145
+  $name: "Apple Vibrancy Color Boost (%)"
+  $description: "Boosts wallpaper saturation (100-200) underneath the tint."
+- smokedTint: "#1820222A"
+  $name: "Smoked Grey Backing Color (Hex ARGB)"
+  $description: "Subtle ~9% Apple neutral crystal tint (1820222A)."
+- specularRim: 42
+  $name: "macOS Specular Rim & Sheen (%)"
+  $description: "Razor-thin 0.75px diagonal crystal highlight (0-100)."
+- outerShadowRing: 0
+  $name: "Outer Contrast Keyline (%)"
+  $description: "Keep at 0 for a single thin Apple hairline, or 10-15 over bright white apps."
+- topInset: 5
+  $name: "Top Inset (px)"
+- bottomFloatGap: 5
+  $name: "Bottom Float Gap (px)"
+- excludeTaskbarFromCapture: true
+  $name: "Exclude Taskbar From Capture"
+  $description: "Prevents taskbar icons from blurring into the glass underneath."
+*/
+// ==/WindhawkModSettings==
+
+#include <windows.h>
+#include <dwmapi.h>
+#include <imm.h>
+#include <inspectable.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <d2d1_1.h>
+#include <d2d1_1helper.h>
+#include <d2d1effects.h>
+#include <dcomp.h>
+#include <uiautomation.h>
+
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
+
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.Metadata.h>
+#include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
+#include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace capture = winrt::Windows::Graphics::Capture;
+namespace directx = winrt::Windows::Graphics::DirectX;
+namespace direct3d11 = winrt::Windows::Graphics::DirectX::Direct3D11;
+
+static constexpr GUID kIID_CaptureItemInterop{
+    0x3628E81B, 0x3CAC, 0x4C60,
+    {0xB7, 0xF4, 0x23, 0xCE, 0x0E, 0x0C, 0x33, 0x56}};
+
+static constexpr GUID kIID_DxgiInterfaceAccess{
+    0xA9B3D012, 0x3DF2, 0x4EE3,
+    {0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1}};
+
+static constexpr GUID kIID_GraphicsCaptureItem{
+    0x79C3F95B, 0x31F7, 0x4EC2,
+    {0xA4, 0x64, 0x63, 0x2E, 0xF5, 0xD3, 0x07, 0x60}};
+
+static constexpr GUID kCLSID_D2D12DAffineTransform{
+    0x6AA97485, 0x6354, 0x4CFC,
+    {0x90, 0x8C, 0xE4, 0xA7, 0x4F, 0x62, 0xC9, 0x6C}};
+
+static constexpr GUID kCLSID_D2D1Saturation{
+    0x5CB2D9CF, 0x327D, 0x459F,
+    {0xA0, 0xCE, 0x40, 0xC0, 0xB2, 0x08, 0x6B, 0xF7}};
+
+static constexpr GUID kCLSID_CUIAutomation{
+    0xFF48DBA4, 0x60EF, 0x4201,
+    {0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E}};
+
+static constexpr GUID kIID_IUIAutomation{
+    0x30CBE57D, 0xD9D0, 0x452A,
+    {0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE}};
+
+struct ICaptureItemInterop : ::IUnknown {
+    virtual HRESULT __stdcall CreateForWindow(HWND window,
+                                              REFIID riid,
+                                              void** result) = 0;
+    virtual HRESULT __stdcall CreateForMonitor(HMONITOR monitor,
+                                               REFIID riid,
+                                               void** result) = 0;
+};
+
+struct IDxgiInterfaceAccess : ::IUnknown {
+    virtual HRESULT __stdcall GetInterface(REFIID iid, void** p) = 0;
+};
+
+extern "C" HRESULT __stdcall CreateDirect3D11DeviceFromDXGIDevice(
+    IDXGIDevice* dxgiDevice,
+    IInspectable** graphicsDevice);
+
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
+#ifndef DXGI_PRESENT_DO_NOT_WAIT
+#define DXGI_PRESENT_DO_NOT_WAIT 0x00000008UL
+#endif
+
+#ifndef DXGI_ERROR_WAS_STILL_DRAWING
+#define DXGI_ERROR_WAS_STILL_DRAWING ((HRESULT)0x887A000AL)
+#endif
+
+static const wchar_t kWindowClass[] = L"WindhawkTaskbarLiquidGlass";
+static constexpr UINT_PTR kIdleTimerId = 1;
+static constexpr UINT_PTR kSlideTimerId = 2;
+static constexpr UINT kIdleTimerIntervalMs = 150;
+static constexpr UINT kSlideTimerIntervalMs = 4;
+static constexpr UINT kMsgAppBoundsChanged = WM_APP + 1;
+static constexpr UINT kMsgFastSlide = WM_APP + 2;
+
+struct Settings {
+    bool autoFitApps = true;
+    int sidePadding = 8;
+    int pillWidth = 550;
+    int horizontalOffset = 0;
+    int pillCornerRadius = 30;
+    int refraction = 76;
+    int bezelWidth = 14;
+    int blur = 3;
+    int vibrancyBoost = 145;
+    int topInset = 5;
+    int bottomFloatGap = 5;
+    int rimHighlight = 42;
+    int outerShadowRing = 0;
+    UINT32 tintArgb = 0x1820222A;
+    bool excludeTaskbarFromCapture = true;
+};
+
+struct ShapeConfig {
+    RECT monitor{};
+    RECT strip{};
+    int glassW = 0;
+    int glassH = 0;
+    int radius = 0;
+    int bezel = 0;
+    int refraction = 0;
+    float blur = 0.0f;
+    float saturation = 1.45f;
+    float rim = 0.0f;
+    float outerRing = 0.0f;
+    UINT32 tintArgb = 0;
+
+    bool operator==(ShapeConfig const& o) const {
+        return EqualRect(&monitor, &o.monitor) && EqualRect(&strip, &o.strip) &&
+               glassW == o.glassW && glassH == o.glassH && radius == o.radius &&
+               bezel == o.bezel && refraction == o.refraction &&
+               blur == o.blur && saturation == o.saturation && rim == o.rim &&
+               outerRing == o.outerRing && tintArgb == o.tintArgb;
+    }
+};
+
+using SetWindowPos_t = BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT);
+SetWindowPos_t g_origSetWindowPos = nullptr;
+
+std::mutex g_settingsMutex;
+Settings g_settings;
+
+std::thread g_thread;
+std::thread g_uiaThread;
+HANDLE g_uiaWakeEvent = nullptr;
+std::atomic<bool> g_stop{false};
+std::atomic<bool> g_needRestart{false};
+std::atomic<bool> g_settingsDirty{false};
+std::atomic<int> g_callbacksInFlight{0};
+std::atomic<bool> g_isFullscreenGame{false};
+std::atomic<bool> g_fastSlideQueued{false};
+std::atomic<bool> g_resizeQueued{false};
+
+HWND g_hwnd = nullptr;
+std::atomic<HWND> g_atomicHwnd{nullptr};
+std::atomic<HWND> g_cachedTaskbar{nullptr};
+HWND g_affinityTaskbar = nullptr;
+HWINEVENTHOOK g_eventHook = nullptr;
+UINT g_shellHookMsg = 0;
+RECT g_lastPlacedGlass{};
+bool g_slideTimerRunning = false;
+ULONGLONG g_slideActiveUntilMs = 0;
+
+// Lock-free atomic app bounds + instant SHELLHOOK burst timer
+std::atomic<bool> g_hasAutoBounds{false};
+std::atomic<LONG> g_autoLeft{0};
+std::atomic<LONG> g_autoRight{0};
+std::atomic<ULONGLONG> g_fastUiaUntilMs{0};
+
+std::mutex g_mutex;
+
+winrt::com_ptr<ID3D11Device> g_d3dDevice;
+winrt::com_ptr<ID3D11DeviceContext> g_d3dContext;
+winrt::com_ptr<IDXGIDevice> g_dxgiDevice;
+winrt::com_ptr<ID2D1Factory1> g_d2dFactory;
+winrt::com_ptr<ID2D1Device> g_d2dDevice;
+winrt::com_ptr<ID2D1DeviceContext> g_d2dContext;
+direct3d11::IDirect3DDevice g_captureDevice{nullptr};
+
+winrt::com_ptr<IDCompositionDevice> g_dcompDevice;
+winrt::com_ptr<IDCompositionTarget> g_dcompTarget;
+winrt::com_ptr<IDCompositionVisual> g_dcompVisual;
+winrt::com_ptr<IDXGISwapChain1> g_swapChain;
+winrt::com_ptr<ID2D1Bitmap1> g_targetBitmap;
+int g_targetWidth = 0;
+int g_targetHeight = 0;
+
+winrt::com_ptr<ID3D11Texture2D> g_stripTexture;
+winrt::com_ptr<ID2D1Bitmap1> g_stripBitmap;
+int g_stripWidth = 0;
+int g_stripHeight = 0;
+bool g_stripValid = false;
+
+winrt::com_ptr<ID2D1Bitmap1> g_lensMap;
+winrt::com_ptr<ID2D1RoundedRectangleGeometry> g_clipGeometry;
+winrt::com_ptr<ID2D1LinearGradientBrush> g_rimBrush;
+winrt::com_ptr<ID2D1LinearGradientBrush> g_sheenBrush;
+winrt::com_ptr<ID2D1LinearGradientBrush> g_tintBrush;
+winrt::com_ptr<ID2D1SolidColorBrush> g_outerKeylineBrush;
+bool g_shapeResourcesValid = false;
+bool g_framePresentedForShape = false;
+
+winrt::com_ptr<ID2D1Effect> g_borderEffect;
+winrt::com_ptr<ID2D1Effect> g_blurEffect;
+winrt::com_ptr<ID2D1Effect> g_saturationEffect;
+winrt::com_ptr<ID2D1Effect> g_transformEffect;
+winrt::com_ptr<ID2D1Effect> g_displacementEffect;
+
+capture::GraphicsCaptureItem g_captureItem{nullptr};
+capture::Direct3D11CaptureFramePool g_framePool{nullptr};
+capture::GraphicsCaptureSession g_captureSession{nullptr};
+winrt::event_token g_frameArrivedToken;
+bool g_capturing = false;
+bool g_dirtyRegionsEnabled = false;
+HMONITOR g_captureMonitor = nullptr;
+
+ShapeConfig g_shape;
+RECT g_glassRect{};
+bool g_layoutValid = false;
+
+BOOL CallSetWindowPos(HWND hWnd,
+                      HWND hWndInsertAfter,
+                      int X,
+                      int Y,
+                      int cx,
+                      int cy,
+                      UINT uFlags) {
+    return g_origSetWindowPos
+               ? g_origSetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags)
+               : ::SetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+}
+
+Settings GetSettings() {
+    std::lock_guard lock(g_settingsMutex);
+    return g_settings;
+}
+
+UINT32 ParseColor(PCWSTR text, UINT32 fallback) {
+    if (!text) {
+        return fallback;
+    }
+    while (*text == L' ' || *text == L'#') {
+        ++text;
+    }
+    size_t length = wcslen(text);
+    wchar_t* end = nullptr;
+    unsigned long value = wcstoul(text, &end, 16);
+    if (end == text) {
+        return fallback;
+    }
+    if (length <= 6) {
+        value |= 0xFF000000;
+    }
+    return static_cast<UINT32>(value);
+}
+
+void TriggerFastAppCheck(ULONGLONG durationMs = 1400) {
+    g_fastUiaUntilMs.store(GetTickCount64() + durationMs,
+                           std::memory_order_relaxed);
+    if (g_uiaWakeEvent) {
+        SetEvent(g_uiaWakeEvent);
+    }
+}
+
+void LoadSettings() {
+    Settings settings;
+    settings.autoFitApps = Wh_GetIntSetting(L"autoFitApps") != 0;
+    settings.sidePadding = std::clamp(Wh_GetIntSetting(L"sidePadding"), 0, 120);
+    settings.pillWidth = std::clamp(Wh_GetIntSetting(L"pillWidth"), 80, 3840);
+    settings.horizontalOffset =
+        std::clamp(Wh_GetIntSetting(L"horizontalOffset"), -1500, 1500);
+    settings.pillCornerRadius =
+        std::clamp(Wh_GetIntSetting(L"pillCornerRadius"), 0, 200);
+    settings.refraction =
+        std::clamp(Wh_GetIntSetting(L"refractionStrength"), -300, 300);
+    settings.bezelWidth = std::clamp(Wh_GetIntSetting(L"glassBezel"), 1, 200);
+    settings.blur = std::clamp(Wh_GetIntSetting(L"frostBlur"), 0, 60);
+    settings.vibrancyBoost =
+        std::clamp(Wh_GetIntSetting(L"vibrancyBoost"), 50, 200);
+    settings.topInset = std::clamp(Wh_GetIntSetting(L"topInset"), 0, 40);
+    settings.bottomFloatGap =
+        std::clamp(Wh_GetIntSetting(L"bottomFloatGap"), 0, 40);
+    settings.rimHighlight =
+        std::clamp(Wh_GetIntSetting(L"specularRim"), 0, 100);
+    settings.outerShadowRing =
+        std::clamp(Wh_GetIntSetting(L"outerShadowRing"), 0, 100);
+    settings.excludeTaskbarFromCapture =
+        Wh_GetIntSetting(L"excludeTaskbarFromCapture") != 0;
+
+    PCWSTR tint = Wh_GetStringSetting(L"smokedTint");
+    settings.tintArgb = ParseColor(tint, 0x1820222A);
+    Wh_FreeStringSetting(tint);
+
+    {
+        std::lock_guard lock(g_settingsMutex);
+        g_settings = settings;
+    }
+    g_settingsDirty = true;
+    TriggerFastAppCheck(600);
+}
+
+HWND FindTaskbarInThisProcess() {
+    HWND cached = g_cachedTaskbar.load(std::memory_order_relaxed);
+    if (cached && IsWindow(cached)) {
+        return cached;
+    }
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!taskbar) {
+        return nullptr;
+    }
+    DWORD processId = 0;
+    GetWindowThreadProcessId(taskbar, &processId);
+    if (processId == GetCurrentProcessId()) {
+        g_cachedTaskbar.store(taskbar, std::memory_order_relaxed);
+        return taskbar;
+    }
+    return nullptr;
+}
+
+void NotifyRenderThreadResize() {
+    HWND notifyHwnd = g_atomicHwnd.load(std::memory_order_acquire);
+    if (notifyHwnd && !g_resizeQueued.exchange(true, std::memory_order_acq_rel)) {
+        PostMessageW(notifyHwnd, kMsgAppBoundsChanged, 0, 0);
+    }
+}
+
+// Dedicated background thread: wakes in 0ms on SHELLHOOK when apps open/close!
+void UiaThreadMain() {
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    winrt::com_ptr<IUIAutomation> uia;
+    winrt::com_ptr<IUIAutomationCondition> taskBtnCondition;
+
+    LONG prevBarTop = LONG_MIN;
+    ULONGLONG lastCursorNearMs = 0;
+    int lastAppCount = 0;
+    double restingSlotWidth = 55.0;
+    bool restingCalibrated = false;
+
+    auto ensureUia = [&]() -> bool {
+        if (uia && taskBtnCondition) {
+            return true;
+        }
+        if (!uia) {
+            if (FAILED(CoCreateInstance(kCLSID_CUIAutomation, nullptr,
+                                        CLSCTX_INPROC_SERVER, kIID_IUIAutomation,
+                                        uia.put_void())) ||
+                !uia) {
+                return false;
+            }
+        }
+        if (!taskBtnCondition) {
+            VARIANT varProp;
+            VariantInit(&varProp);
+            varProp.vt = VT_BSTR;
+            varProp.bstrVal =
+                SysAllocString(L"Taskbar.TaskListButtonAutomationPeer");
+            if (!varProp.bstrVal) {
+                return false;
+            }
+            HRESULT hr = uia->CreatePropertyCondition(
+                30012, varProp, taskBtnCondition.put());
+            VariantClear(&varProp);
+            if (FAILED(hr) || !taskBtnCondition) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    while (!g_stop.load(std::memory_order_relaxed)) {
+        bool inFastBurst =
+            GetTickCount64() < g_fastUiaUntilMs.load(std::memory_order_relaxed);
+        DWORD waitMs = inFastBurst ? 16 : 120;
+        if (g_uiaWakeEvent) {
+            WaitForSingleObject(g_uiaWakeEvent, waitMs);
+        } else {
+            Sleep(waitMs);
+        }
+        if (g_stop.load(std::memory_order_relaxed)) {
+            break;
+        }
+        if (!GetSettings().autoFitApps) {
+            continue;
+        }
+        HWND taskbar = FindTaskbarInThisProcess();
+        if (!taskbar || !IsWindowVisible(taskbar)) {
+            continue;
+        }
+        RECT barRect{};
+        if (!GetWindowRect(taskbar, &barRect)) {
+            continue;
+        }
+        HMONITOR mon = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfoW(mon, &mi)) {
+            continue;
+        }
+
+        // Skip only during active mid-slide frames so 144Hz slide stays 100% smooth
+        bool isSliding = (prevBarTop != LONG_MIN) &&
+                         (std::labs(barRect.top - prevBarTop) > 1);
+        prevBarTop = barRect.top;
+        if (isSliding && g_hasAutoBounds.load(std::memory_order_relaxed)) {
+            continue;
+        }
+
+        UINT dpi = GetDpiForWindow(taskbar);
+        if (!dpi) {
+            dpi = 96;
+        }
+        bool barParkedHidden =
+            (barRect.top >= mi.rcMonitor.bottom - MulDiv(5, dpi, 96));
+
+        POINT pt{};
+        bool cursorNearBar = false;
+        ULONGLONG now = GetTickCount64();
+        if (GetCursorPos(&pt)) {
+            LONG hoverZoneY = MulDiv(68, dpi, 96);
+            cursorNearBar = !barParkedHidden &&
+                            (pt.x >= barRect.left && pt.x <= barRect.right &&
+                             pt.y >= barRect.top - hoverZoneY &&
+                             pt.y <= barRect.bottom + hoverZoneY);
+            if (cursorNearBar) {
+                lastCursorNearMs = now;
+            }
+        }
+        bool dockMagnified =
+            cursorNearBar || (!barParkedHidden && (now - lastCursorNearMs) < 420);
+
+        if (!ensureUia()) {
+            continue;
+        }
+
+        try {
+            winrt::com_ptr<IUIAutomationElement> root;
+            if (FAILED(uia->ElementFromHandle(taskbar, root.put())) || !root) {
+                continue;
+            }
+            winrt::com_ptr<IUIAutomationElementArray> items;
+            if (FAILED(root->FindAll(TreeScope_Descendants,
+                                     taskBtnCondition.get(), items.put())) ||
+                !items) {
+                continue;
+            }
+            int count = 0;
+            if (FAILED(items->get_Length(&count)) || count <= 0) {
+                continue;
+            }
+
+            // Threshold at 28px (scaled) drops closing icons midway through shrink animation
+            int minBtnW = MulDiv(28, dpi, 96);
+            LONG minL = LONG_MAX;
+            LONG maxR = LONG_MIN;
+            int validCount = 0;
+
+            for (int i = 0; i < count; ++i) {
+                winrt::com_ptr<IUIAutomationElement> item;
+                if (FAILED(items->GetElement(i, item.put())) || !item) {
+                    continue;
+                }
+                BOOL isOffscreen = FALSE;
+                item->get_CurrentIsOffscreen(&isOffscreen);
+                RECT rc{};
+                bool hasRect = SUCCEEDED(item->get_CurrentBoundingRectangle(&rc));
+                int w = rc.right - rc.left;
+                int h = rc.bottom - rc.top;
+
+                if (hasRect && w >= minBtnW && w <= 400 && h >= 8 &&
+                    rc.left >= barRect.left - 8 && rc.right <= barRect.right + 8) {
+                    minL = std::min(minL, rc.left);
+                    maxR = std::max(maxR, rc.right);
+                    ++validCount;
+                } else if (barParkedHidden && !isOffscreen &&
+                           (!hasRect || w == 0 || w >= minBtnW)) {
+                    ++validCount;
+                }
+            }
+            if (validCount <= 0) {
+                continue;
+            }
+
+            bool hasBounds = g_hasAutoBounds.load(std::memory_order_relaxed);
+
+            // Hovered (magnified) OR parked hidden off-screen:
+            // Freeze width on hover, but resize INSTANTLY whenever app count changes!
+            if (dockMagnified || barParkedHidden || minL >= maxR) {
+                if (!hasBounds) {
+                    if (minL < maxR) {
+                        restingSlotWidth =
+                            static_cast<double>(maxR - minL) / validCount;
+                        g_autoLeft.store(minL, std::memory_order_relaxed);
+                        g_autoRight.store(maxR, std::memory_order_relaxed);
+                        g_hasAutoBounds.store(true, std::memory_order_release);
+                        lastAppCount = validCount;
+                        restingCalibrated = false;
+                        NotifyRenderThreadResize();
+                    }
+                    continue;
+                }
+                if (validCount != lastAppCount) {
+                    LONG estSpan = static_cast<LONG>(
+                        std::lround(restingSlotWidth * validCount));
+                    LONG centerX = (barRect.left + barRect.right) / 2;
+                    g_autoLeft.store(centerX - estSpan / 2,
+                                     std::memory_order_relaxed);
+                    g_autoRight.store(centerX - estSpan / 2 + estSpan,
+                                      std::memory_order_relaxed);
+                    g_hasAutoBounds.store(true, std::memory_order_release);
+                    lastAppCount = validCount;
+                    restingCalibrated = false;
+                    NotifyRenderThreadResize();
+                }
+                continue;
+            }
+
+            // Visible on-screen & unmagnified -> calibrate exact pixel bounds!
+            restingSlotWidth =
+                static_cast<double>(maxR - minL) / static_cast<double>(validCount);
+            LONG curL = g_autoLeft.load(std::memory_order_relaxed);
+            LONG curR = g_autoRight.load(std::memory_order_relaxed);
+            if (!hasBounds || !restingCalibrated || validCount != lastAppCount ||
+                std::labs(minL - curL) > 2 || std::labs(maxR - curR) > 2) {
+                g_autoLeft.store(minL, std::memory_order_relaxed);
+                g_autoRight.store(maxR, std::memory_order_relaxed);
+                g_hasAutoBounds.store(true, std::memory_order_release);
+                restingCalibrated = true;
+                lastAppCount = validCount;
+                NotifyRenderThreadResize();
+            }
+        } catch (...) {
+        }
+    }
+
+    taskBtnCondition = nullptr;
+    uia = nullptr;
+    if (SUCCEEDED(hrInit)) {
+        CoUninitialize();
+    }
+}
+
+D2D1_COLOR_F ColorFromArgb(UINT32 argb, float alphaScale = 1.0f) {
+    float a = std::clamp((((argb >> 24) & 0xFF) / 255.0f) * alphaScale, 0.0f, 1.0f);
+    return D2D1::ColorF(((argb >> 16) & 0xFF) / 255.0f,
+                        ((argb >> 8) & 0xFF) / 255.0f,
+                        (argb & 0xFF) / 255.0f,
+                        a);
+}
+
+void UpdateTaskbarAffinity(HWND taskbar, bool exclude) {
+    HWND target = exclude ? taskbar : nullptr;
+    if (target == g_affinityTaskbar) {
+        return;
+    }
+    if (g_affinityTaskbar && IsWindow(g_affinityTaskbar)) {
+        SetWindowDisplayAffinity(g_affinityTaskbar, WDA_NONE);
+    }
+    g_affinityTaskbar = nullptr;
+    if (target) {
+        if (SetWindowDisplayAffinity(target, WDA_EXCLUDEFROMCAPTURE)) {
+            g_affinityTaskbar = target;
+        }
+    }
+}
+
+bool CreateDevicesLocked() {
+    if (g_d3dDevice) {
+        return true;
+    }
+    D3D_FEATURE_LEVEL featureLevels[] = {
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    };
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   featureLevels, ARRAYSIZE(featureLevels),
+                                   D3D11_SDK_VERSION, g_d3dDevice.put(),
+                                   nullptr, g_d3dContext.put());
+    if (FAILED(hr)) {
+        return false;
+    }
+    try {
+        g_dxgiDevice = g_d3dDevice.as<IDXGIDevice>();
+        D2D1_FACTORY_OPTIONS factoryOptions{};
+        winrt::check_hresult(D2D1CreateFactory(
+            D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory1),
+            &factoryOptions,
+            reinterpret_cast<void**>(g_d2dFactory.put())));
+        winrt::check_hresult(
+            g_d2dFactory->CreateDevice(g_dxgiDevice.get(), g_d2dDevice.put()));
+        winrt::check_hresult(g_d2dDevice->CreateDeviceContext(
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, g_d2dContext.put()));
+        winrt::com_ptr<IInspectable> inspectable;
+        winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(
+            g_dxgiDevice.get(), inspectable.put()));
+        g_captureDevice = inspectable.as<direct3d11::IDirect3DDevice>();
+        winrt::check_hresult(DCompositionCreateDevice(
+            g_dxgiDevice.get(), __uuidof(IDCompositionDevice),
+            g_dcompDevice.put_void()));
+        winrt::check_hresult(g_dcompDevice->CreateTargetForHwnd(
+            g_hwnd, TRUE, g_dcompTarget.put()));
+        winrt::check_hresult(g_dcompDevice->CreateVisual(g_dcompVisual.put()));
+        winrt::check_hresult(g_dcompTarget->SetRoot(g_dcompVisual.get()));
+
+        winrt::check_hresult(
+            g_d2dContext->CreateEffect(CLSID_D2D1Border, g_borderEffect.put()));
+        g_borderEffect->SetValue(D2D1_BORDER_PROP_EDGE_MODE_X,
+                                 D2D1_BORDER_EDGE_MODE_CLAMP);
+        g_borderEffect->SetValue(D2D1_BORDER_PROP_EDGE_MODE_Y,
+                                 D2D1_BORDER_EDGE_MODE_CLAMP);
+
+        winrt::check_hresult(g_d2dContext->CreateEffect(
+            CLSID_D2D1GaussianBlur, g_blurEffect.put()));
+
+        winrt::check_hresult(g_d2dContext->CreateEffect(
+            kCLSID_D2D1Saturation, g_saturationEffect.put()));
+
+        winrt::check_hresult(g_d2dContext->CreateEffect(
+            kCLSID_D2D12DAffineTransform, g_transformEffect.put()));
+        g_transformEffect->SetValue(D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE,
+                                    D2D1_BORDER_MODE_HARD);
+
+        winrt::check_hresult(g_d2dContext->CreateEffect(
+            CLSID_D2D1DisplacementMap, g_displacementEffect.put()));
+        g_displacementEffect->SetValue(
+            D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT,
+            D2D1_CHANNEL_SELECTOR_R);
+        g_displacementEffect->SetValue(
+            D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT,
+            D2D1_CHANNEL_SELECTOR_G);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+void ReleaseDevicesLocked() {
+    g_layoutValid = false;
+    g_shapeResourcesValid = false;
+    g_framePresentedForShape = false;
+    g_stripValid = false;
+    g_rimBrush = nullptr;
+    g_sheenBrush = nullptr;
+    g_tintBrush = nullptr;
+    g_outerKeylineBrush = nullptr;
+    g_clipGeometry = nullptr;
+    g_lensMap = nullptr;
+    g_borderEffect = nullptr;
+    g_blurEffect = nullptr;
+    g_saturationEffect = nullptr;
+    g_transformEffect = nullptr;
+    g_displacementEffect = nullptr;
+    g_stripBitmap = nullptr;
+    g_stripTexture = nullptr;
+    g_stripWidth = g_stripHeight = 0;
+    if (g_d2dContext) {
+        g_d2dContext->SetTarget(nullptr);
+    }
+    g_targetBitmap = nullptr;
+    g_swapChain = nullptr;
+    g_targetWidth = g_targetHeight = 0;
+    if (g_dcompTarget) {
+        g_dcompTarget->SetRoot(nullptr);
+    }
+    if (g_dcompDevice) {
+        g_dcompDevice->Commit();
+    }
+    g_dcompVisual = nullptr;
+    g_dcompTarget = nullptr;
+    g_dcompDevice = nullptr;
+    g_captureDevice = nullptr;
+    g_d2dContext = nullptr;
+    g_d2dDevice = nullptr;
+    g_d2dFactory = nullptr;
+    g_dxgiDevice = nullptr;
+    g_d3dContext = nullptr;
+    g_d3dDevice = nullptr;
+}
+
+bool EnsureSwapChainLocked(int width, int height) {
+    if (g_swapChain && g_targetBitmap && g_targetWidth == width &&
+        g_targetHeight == height) {
+        return true;
+    }
+    g_d2dContext->SetTarget(nullptr);
+    g_targetBitmap = nullptr;
+    g_framePresentedForShape = false;
+    try {
+        if (g_swapChain) {
+            winrt::check_hresult(g_swapChain->ResizeBuffers(
+                3, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0));
+        } else {
+            winrt::com_ptr<IDXGIAdapter> adapter;
+            winrt::check_hresult(g_dxgiDevice->GetAdapter(adapter.put()));
+            winrt::com_ptr<IDXGIFactory2> factory;
+            winrt::check_hresult(adapter->GetParent(__uuidof(IDXGIFactory2),
+                                                    factory.put_void()));
+            DXGI_SWAP_CHAIN_DESC1 desc{};
+            desc.Width = width;
+            desc.Height = height;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            desc.BufferCount = 3;
+            desc.Scaling = DXGI_SCALING_STRETCH;
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+            winrt::check_hresult(factory->CreateSwapChainForComposition(
+                g_d3dDevice.get(), &desc, nullptr, g_swapChain.put()));
+            winrt::check_hresult(
+                g_dcompVisual->SetContent(g_swapChain.get()));
+            winrt::check_hresult(g_dcompDevice->Commit());
+        }
+        winrt::com_ptr<IDXGISurface> backBuffer;
+        winrt::check_hresult(g_swapChain->GetBuffer(
+            0, __uuidof(IDXGISurface), backBuffer.put_void()));
+        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                              D2D1_ALPHA_MODE_PREMULTIPLIED));
+        winrt::check_hresult(g_d2dContext->CreateBitmapFromDxgiSurface(
+            backBuffer.get(), &props, g_targetBitmap.put()));
+    } catch (...) {
+        g_targetBitmap = nullptr;
+        g_swapChain = nullptr;
+        g_needRestart = true;
+        return false;
+    }
+    g_targetWidth = width;
+    g_targetHeight = height;
+    return true;
+}
+
+bool EnsureStripLocked(int width, int height) {
+    if (g_stripTexture && g_stripBitmap && g_stripWidth == width &&
+        g_stripHeight == height) {
+        return true;
+    }
+    g_stripBitmap = nullptr;
+    g_stripTexture = nullptr;
+    g_stripValid = false;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    try {
+        winrt::check_hresult(g_d3dDevice->CreateTexture2D(
+            &desc, nullptr, g_stripTexture.put()));
+        D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                              D2D1_ALPHA_MODE_IGNORE));
+        winrt::check_hresult(g_d2dContext->CreateBitmapFromDxgiSurface(
+            g_stripTexture.as<IDXGISurface>().get(), &props,
+            g_stripBitmap.put()));
+    } catch (...) {
+        g_stripBitmap = nullptr;
+        g_stripTexture = nullptr;
+        return false;
+    }
+    g_stripWidth = width;
+    g_stripHeight = height;
+    return true;
+}
+
+bool BuildLensMapLocked() {
+    int width = g_shape.glassW;
+    int height = g_shape.glassH;
+    double glassWidth = static_cast<double>(width);
+    double glassHeight = static_cast<double>(height);
+    double centerX = glassWidth * 0.5;
+    double centerY = glassHeight * 0.5;
+    double halfMin = std::min(glassWidth, glassHeight) * 0.5;
+    double bezel = std::clamp(static_cast<double>(g_shape.bezel), 1.0, halfMin);
+    double fieldRadius =
+        std::clamp(std::max(static_cast<double>(g_shape.radius), bezel), 0.0,
+                   halfMin);
+    double innerHalfWidth = glassWidth * 0.5 - fieldRadius;
+    double innerHalfHeight = glassHeight * 0.5 - fieldRadius;
+
+    double sign = g_shape.refraction >= 0 ? 1.0 : -1.0;
+    double directionLeft = sign;
+    double directionTop = sign;
+    double directionRight = sign;
+    double directionBottom = -sign;
+
+    auto signedDistance = [&](double x, double y) {
+        double qx = std::abs(x - centerX) - innerHalfWidth;
+        double qy = std::abs(y - centerY) - innerHalfHeight;
+        double outsideX = std::max(qx, 0.0);
+        double outsideY = std::max(qy, 0.0);
+        return std::sqrt(outsideX * outsideX + outsideY * outsideY) +
+               std::min(std::max(qx, qy), 0.0) - fieldRadius;
+    };
+
+    std::vector<BYTE> pixels(static_cast<size_t>(width) * height * 4);
+
+    for (int y = 0; y < height; ++y) {
+        double fy = y + 0.5;
+        for (int x = 0; x < width; ++x) {
+            double fx = x + 0.5;
+            double offsetX = 0.0;
+            double offsetY = 0.0;
+            double depth = -signedDistance(fx, fy);
+            if (depth < bezel) {
+                double gradX = signedDistance(fx + 0.75, fy) -
+                               signedDistance(fx - 0.75, fy);
+                double gradY = signedDistance(fx, fy + 0.75) -
+                               signedDistance(fx, fy - 0.75);
+                double gradLength = std::sqrt(gradX * gradX + gradY * gradY);
+                if (gradLength > 0.0001) {
+                    double t = 1.0 - std::clamp(depth / bezel, 0.0, 1.0);
+                    double t2 = t * t;
+                    double meniscus = t2 * t2;
+
+                    double cornerT = fieldRadius > 0.5
+                        ? std::clamp((std::abs(fx - centerX) - innerHalfWidth) / fieldRadius, 0.0, 1.0)
+                        : 0.0;
+                    double cornerWeight = cornerT * cornerT * (3.0 - 2.0 * cornerT);
+                    double amount = meniscus * (0.18 + 0.82 * cornerWeight);
+
+                    offsetX = (fx < centerX ? directionLeft : directionRight) *
+                              gradX / gradLength * amount;
+                    offsetY = (fy < centerY ? directionTop : directionBottom) *
+                              gradY / gradLength * amount;
+                }
+            }
+            size_t index = (static_cast<size_t>(y) * width + x) * 4;
+            pixels[index + 0] = 0x80;
+            pixels[index + 1] = static_cast<BYTE>(std::clamp(
+                static_cast<int>(std::lround(128.0 + offsetY * 127.0)), 0,
+                255));
+            pixels[index + 2] = static_cast<BYTE>(std::clamp(
+                static_cast<int>(std::lround(128.0 + offsetX * 127.0)), 0,
+                255));
+            pixels[index + 3] = 0xFF;
+        }
+    }
+
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+    g_lensMap = nullptr;
+    HRESULT hr = g_d2dContext->CreateBitmap(D2D1::SizeU(width, height),
+                                            pixels.data(), width * 4, &props,
+                                            g_lensMap.put());
+    return SUCCEEDED(hr);
+}
+
+bool EnsureShapeResourcesLocked() {
+    if (g_shapeResourcesValid) {
+        return true;
+    }
+    float width = static_cast<float>(g_shape.glassW);
+    float height = static_cast<float>(g_shape.glassH);
+    float radius = static_cast<float>(g_shape.radius);
+    g_clipGeometry = nullptr;
+    g_rimBrush = nullptr;
+    g_sheenBrush = nullptr;
+    g_tintBrush = nullptr;
+    g_outerKeylineBrush = nullptr;
+    g_lensMap = nullptr;
+
+    HRESULT hr = g_d2dFactory->CreateRoundedRectangleGeometry(
+        D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, width, height), radius,
+                          radius),
+        g_clipGeometry.put());
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    if ((g_shape.tintArgb >> 24) != 0) {
+        D2D1_GRADIENT_STOP tintStops[] = {
+            {0.0f, ColorFromArgb(g_shape.tintArgb, 0.35f)},
+            {0.55f, ColorFromArgb(g_shape.tintArgb, 0.65f)},
+            {1.0f, ColorFromArgb(g_shape.tintArgb, 0.90f)},
+        };
+        winrt::com_ptr<ID2D1GradientStopCollection> tintCollection;
+        if (SUCCEEDED(g_d2dContext->CreateGradientStopCollection(
+                tintStops, ARRAYSIZE(tintStops), tintCollection.put()))) {
+            g_d2dContext->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, height)),
+                tintCollection.get(), g_tintBrush.put());
+        }
+    }
+
+    if (g_shape.outerRing > 0.0f) {
+        g_d2dContext->CreateSolidColorBrush(
+            D2D1::ColorF(0.0f, 0.0f, 0.0f, g_shape.outerRing),
+            g_outerKeylineBrush.put());
+    }
+
+    if (g_shape.rim > 0.0f) {
+        D2D1_GRADIENT_STOP rimStops[] = {
+            {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, std::min(1.0f, g_shape.rim * 1.20f))},
+            {0.45f, D2D1::ColorF(1.0f, 1.0f, 1.0f, g_shape.rim * 0.18f)},
+            {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, g_shape.rim * 0.72f)},
+        };
+        winrt::com_ptr<ID2D1GradientStopCollection> rimCollection;
+        if (SUCCEEDED(g_d2dContext->CreateGradientStopCollection(
+                rimStops, ARRAYSIZE(rimStops), rimCollection.put()))) {
+            g_d2dContext->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(width, height)),
+                rimCollection.get(), g_rimBrush.put());
+        }
+
+        D2D1_GRADIENT_STOP sheenStops[] = {
+            {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, g_shape.rim * 0.22f)},
+            {0.38f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
+            {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, g_shape.rim * 0.05f)},
+        };
+        winrt::com_ptr<ID2D1GradientStopCollection> sheenCollection;
+        if (SUCCEEDED(g_d2dContext->CreateGradientStopCollection(
+                sheenStops, ARRAYSIZE(sheenStops), sheenCollection.put()))) {
+            g_d2dContext->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, height)),
+                sheenCollection.get(), g_sheenBrush.put());
+        }
+    }
+    if (g_shape.refraction != 0 && !BuildLensMapLocked()) {
+        return false;
+    }
+    g_shapeResourcesValid = true;
+    return true;
+}
+
+void DrawLocked() {
+    if (!g_layoutValid || !g_stripValid || !g_targetBitmap ||
+        !g_stripBitmap || !EnsureShapeResourcesLocked()) {
+        return;
+    }
+    float width = static_cast<float>(g_shape.glassW);
+    float height = static_cast<float>(g_shape.glassH);
+    float radius = static_cast<float>(g_shape.radius);
+
+    LONG effectiveTop = g_glassRect.top;
+    if (effectiveTop >= g_shape.monitor.bottom) {
+        effectiveTop = g_shape.monitor.bottom - g_shape.glassH;
+    }
+
+    float tx = static_cast<float>(g_shape.strip.left - g_glassRect.left);
+    float ty = static_cast<float>(g_shape.strip.top - effectiveTop);
+
+    g_borderEffect->SetInput(0, g_stripBitmap.get());
+    g_blurEffect->SetInputEffect(0, g_borderEffect.get());
+    g_blurEffect->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+                           g_shape.blur);
+    g_saturationEffect->SetInputEffect(0, g_blurEffect.get());
+    g_saturationEffect->SetValue(0U, g_shape.saturation);
+    g_transformEffect->SetInputEffect(0, g_saturationEffect.get());
+    g_transformEffect->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
+                                D2D1::Matrix3x2F::Translation(tx, ty));
+
+    ID2D1Effect* output = g_transformEffect.get();
+    if (g_shape.refraction != 0 && g_lensMap) {
+        g_displacementEffect->SetInputEffect(0, g_transformEffect.get());
+        g_displacementEffect->SetInput(1, g_lensMap.get());
+        g_displacementEffect->SetValue(
+            D2D1_DISPLACEMENTMAP_PROP_SCALE,
+            2.0f * static_cast<float>(std::abs(g_shape.refraction)));
+        output = g_displacementEffect.get();
+    }
+
+    D2D1_POINT_2F zeroOffset = D2D1::Point2F(0.0f, 0.0f);
+
+    g_d2dContext->SetTarget(g_targetBitmap.get());
+    g_d2dContext->BeginDraw();
+    g_d2dContext->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    g_d2dContext->PushLayer(
+        D2D1::LayerParameters1(D2D1::InfiniteRect(), g_clipGeometry.get(),
+                               D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                               D2D1::IdentityMatrix(), 1.0f, nullptr,
+                               D2D1_LAYER_OPTIONS1_NONE),
+        nullptr);
+    g_d2dContext->DrawImage(output, &zeroOffset, nullptr,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    if (g_tintBrush) {
+        g_d2dContext->FillRectangle(D2D1::RectF(0.0f, 0.0f, width, height),
+                                    g_tintBrush.get());
+    }
+    if (g_sheenBrush) {
+        g_d2dContext->FillRectangle(D2D1::RectF(0.0f, 0.0f, width, height),
+                                    g_sheenBrush.get());
+    }
+    if (g_outerKeylineBrush) {
+        float outerInset = 0.5f;
+        g_d2dContext->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(outerInset, outerInset,
+                                          width - outerInset,
+                                          height - outerInset),
+                              std::max(0.0f, radius - outerInset),
+                              std::max(0.0f, radius - outerInset)),
+            g_outerKeylineBrush.get(), 0.75f);
+    }
+    if (g_rimBrush) {
+        float inset = 0.5f;
+        g_d2dContext->DrawRoundedRectangle(
+            D2D1::RoundedRect(D2D1::RectF(inset, inset, width - inset,
+                                          height - inset),
+                              std::max(0.0f, radius - inset),
+                              std::max(0.0f, radius - inset)),
+            g_rimBrush.get(), 0.75f);
+    }
+    g_d2dContext->PopLayer();
+    HRESULT hr = g_d2dContext->EndDraw();
+    g_d2dContext->SetTarget(nullptr);
+    if (FAILED(hr)) {
+        g_needRestart = true;
+        return;
+    }
+    hr = g_swapChain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+        g_needRestart = true;
+        return;
+    }
+    g_framePresentedForShape = true;
+}
+
+bool FrameTouchesStripLocked(capture::Direct3D11CaptureFrame const& frame) {
+    if (!g_dirtyRegionsEnabled) {
+        return true;
+    }
+    try {
+        if (frame.DirtyRegionMode() !=
+            capture::GraphicsCaptureDirtyRegionMode::ReportAndRender) {
+            return true;
+        }
+        RECT strip = g_shape.strip;
+        OffsetRect(&strip, -g_shape.monitor.left, -g_shape.monitor.top);
+        for (auto const& dirty : frame.DirtyRegions()) {
+            RECT dirtyRect{dirty.X, dirty.Y, dirty.X + dirty.Width,
+                           dirty.Y + dirty.Height};
+            RECT intersection;
+            if (IntersectRect(&intersection, &strip, &dirtyRect)) {
+                return true;
+            }
+        }
+        return false;
+    } catch (...) {
+        return true;
+    }
+}
+
+void RenderFrameLocked(capture::Direct3D11CaptureFrame const& frame) {
+    if (!g_layoutValid || !g_stripTexture) {
+        return;
+    }
+    if (g_stripValid && g_framePresentedForShape &&
+        !FrameTouchesStripLocked(frame)) {
+        return;
+    }
+    auto surface = frame.Surface();
+    winrt::com_ptr<IDxgiInterfaceAccess> access;
+    winrt::check_hresult(
+        reinterpret_cast<::IUnknown*>(winrt::get_abi(surface))
+            ->QueryInterface(kIID_DxgiInterfaceAccess, access.put_void()));
+    winrt::com_ptr<ID3D11Texture2D> frameTexture;
+    winrt::check_hresult(access->GetInterface(__uuidof(ID3D11Texture2D),
+                                              frameTexture.put_void()));
+    D3D11_TEXTURE2D_DESC desc{};
+    frameTexture->GetDesc(&desc);
+    RECT strip = g_shape.strip;
+    OffsetRect(&strip, -g_shape.monitor.left, -g_shape.monitor.top);
+    if (strip.left < 0 || strip.top < 0 ||
+        strip.right > static_cast<LONG>(desc.Width) ||
+        strip.bottom > static_cast<LONG>(desc.Height)) {
+        g_needRestart = true;
+        return;
+    }
+    D3D11_BOX box{static_cast<UINT>(strip.left),
+                  static_cast<UINT>(strip.top),
+                  0,
+                  static_cast<UINT>(strip.right),
+                  static_cast<UINT>(strip.bottom),
+                  1};
+    g_d3dContext->CopySubresourceRegion(g_stripTexture.get(), 0, 0, 0, 0,
+                                        frameTexture.get(), 0, &box);
+    g_stripValid = true;
+    if (g_glassRect.top < g_shape.monitor.bottom || !g_framePresentedForShape) {
+        DrawLocked();
+    }
+}
+
+void OnFrameArrived(capture::Direct3D11CaptureFramePool const& sender,
+                    winrt::Windows::Foundation::IInspectable const&) {
+    g_callbacksInFlight.fetch_add(1);
+    try {
+        auto frame = sender.TryGetNextFrame();
+        if (frame) {
+            {
+                std::lock_guard lock(g_mutex);
+                if (g_capturing) {
+                    RenderFrameLocked(frame);
+                }
+            }
+            frame.Close();
+        }
+    } catch (...) {
+    }
+    g_callbacksInFlight.fetch_sub(1);
+}
+
+bool StartCaptureLocked(HMONITOR monitor) {
+    try {
+        auto factory =
+            winrt::get_activation_factory<capture::GraphicsCaptureItem>();
+        winrt::com_ptr<ICaptureItemInterop> interop;
+        winrt::check_hresult(
+            reinterpret_cast<::IUnknown*>(winrt::get_abi(factory))
+                ->QueryInterface(kIID_CaptureItemInterop, interop.put_void()));
+        void* rawItem = nullptr;
+        winrt::check_hresult(interop->CreateForMonitor(
+            monitor, kIID_GraphicsCaptureItem, &rawItem));
+        g_captureItem = capture::GraphicsCaptureItem{
+            rawItem, winrt::take_ownership_from_abi};
+        g_framePool = capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
+            g_captureDevice,
+            directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
+            g_captureItem.Size());
+        g_frameArrivedToken = g_framePool.FrameArrived(OnFrameArrived);
+        g_captureSession = g_framePool.CreateCaptureSession(g_captureItem);
+        g_dirtyRegionsEnabled = false;
+        try {
+            if (winrt::Windows::Foundation::Metadata::ApiInformation::
+                    IsPropertyPresent(
+                        L"Windows.Graphics.Capture.GraphicsCaptureSession",
+                        L"DirtyRegionMode")) {
+                g_captureSession.DirtyRegionMode(
+                    capture::GraphicsCaptureDirtyRegionMode::ReportAndRender);
+                g_dirtyRegionsEnabled = true;
+            }
+        } catch (...) {
+        }
+        try {
+            g_captureSession.IsBorderRequired(false);
+        } catch (...) {
+        }
+        try {
+            g_captureSession.IsCursorCaptureEnabled(false);
+        } catch (...) {
+        }
+        g_stripValid = false;
+        g_capturing = true;
+        g_captureMonitor = monitor;
+        g_captureSession.StartCapture();
+        return true;
+    } catch (...) {
+    }
+    g_capturing = false;
+    g_captureSession = nullptr;
+    g_framePool = nullptr;
+    g_captureItem = nullptr;
+    return false;
+}
+
+void StopCapture() {
+    capture::GraphicsCaptureSession session{nullptr};
+    capture::Direct3D11CaptureFramePool framePool{nullptr};
+    winrt::event_token token{};
+    {
+        std::lock_guard lock(g_mutex);
+        g_capturing = false;
+        g_captureMonitor = nullptr;
+        session = std::move(g_captureSession);
+        framePool = std::move(g_framePool);
+        token = g_frameArrivedToken;
+        g_captureSession = nullptr;
+        g_framePool = nullptr;
+        g_captureItem = nullptr;
+    }
+    try {
+        if (framePool) {
+            framePool.FrameArrived(token);
+        }
+        if (session) {
+            session.Close();
+        }
+        if (framePool) {
+            framePool.Close();
+        }
+    } catch (...) {
+    }
+}
+
+bool ComputeShapeAndGlass(HWND taskbar,
+                          Settings const& settings,
+                          ShapeConfig& shape,
+                          RECT& glass) {
+    RECT windowRect;
+    if (!GetWindowRect(taskbar, &windowRect)) {
+        return false;
+    }
+    HMONITOR monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{sizeof(monitorInfo)};
+    if (!GetMonitorInfoW(monitor, &monitorInfo)) {
+        return false;
+    }
+    UINT dpi = GetDpiForWindow(taskbar);
+    if (!dpi) {
+        dpi = 96;
+    }
+    auto scale = [dpi](int value) { return MulDiv(value, dpi, 96); };
+
+    shape.monitor = monitorInfo.rcMonitor;
+
+    int barWidth = windowRect.right - windowRect.left;
+    int barHeight = windowRect.bottom - windowRect.top;
+    if (barWidth < 64 || barHeight < 16) {
+        return false;
+    }
+
+    int pillH = std::max(12, barHeight - scale(settings.topInset) -
+                                 scale(settings.bottomFloatGap));
+    int offsetPx = scale(settings.horizontalOffset);
+
+    int left = 0;
+    int pillW = 0;
+
+    if (settings.autoFitApps && g_hasAutoBounds.load(std::memory_order_acquire)) {
+        int padX = scale(settings.sidePadding);
+        LONG aLeft = g_autoLeft.load(std::memory_order_relaxed);
+        LONG aRight = g_autoRight.load(std::memory_order_relaxed);
+        int rawLeft = static_cast<int>(aLeft) - padX + offsetPx;
+        int rawRight = static_cast<int>(aRight) + padX + offsetPx;
+        pillW = std::clamp(rawRight - rawLeft, 48, barWidth);
+        left = std::clamp(rawLeft,
+                          static_cast<int>(windowRect.left),
+                          static_cast<int>(windowRect.right) - pillW);
+    } else {
+        pillW = std::clamp(scale(settings.pillWidth), 64, barWidth);
+        int centerX = (windowRect.left + windowRect.right) / 2 + offsetPx;
+        left = std::clamp(centerX - pillW / 2,
+                          static_cast<int>(windowRect.left),
+                          static_cast<int>(windowRect.right) - pillW);
+    }
+
+    int top = windowRect.top + scale(settings.topInset);
+    if (windowRect.top >= shape.monitor.bottom - scale(5)) {
+        top = shape.monitor.bottom + 2;
+    }
+
+    glass = {left, top, left + pillW, top + pillH};
+
+    shape.glassW = pillW;
+    shape.glassH = pillH;
+    shape.radius =
+        std::clamp(scale(settings.pillCornerRadius), 0, std::min(pillW, pillH) / 2);
+    shape.bezel = std::max(1, scale(settings.bezelWidth));
+    shape.refraction = scale(settings.refraction);
+    shape.blur = static_cast<float>(scale(settings.blur));
+    shape.saturation = std::clamp(settings.vibrancyBoost / 100.0f, 0.0f, 2.0f);
+    shape.rim = settings.rimHighlight / 100.0f;
+    shape.outerRing = settings.outerShadowRing / 100.0f;
+    shape.tintArgb = settings.tintArgb;
+
+    int pad = static_cast<int>(std::ceil(shape.blur * 3.0f)) +
+              std::abs(shape.refraction) + 4;
+    shape.strip = {
+        shape.monitor.left,
+        std::max(shape.monitor.top,
+                 static_cast<LONG>(shape.monitor.bottom - barHeight - pad - scale(16))),
+        shape.monitor.right,
+        shape.monitor.bottom};
+
+    return (shape.strip.right - shape.strip.left >= 8) &&
+           (shape.strip.bottom - shape.strip.top >= 8);
+}
+
+bool IsTopmost(HWND hwnd) {
+    return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+bool IsGlassDirectlyBelowTaskbar(HWND taskbar) {
+    return IsTopmost(taskbar) == IsTopmost(g_hwnd) &&
+           GetWindow(taskbar, GW_HWNDNEXT) == g_hwnd;
+}
+
+bool IsGlassBelowTaskbar(HWND taskbar, RECT const& glass) {
+    if (IsTopmost(taskbar) != IsTopmost(g_hwnd)) {
+        return false;
+    }
+    DWORD selfPid = GetCurrentProcessId();
+    for (HWND hwnd = GetWindow(taskbar, GW_HWNDNEXT); hwnd;
+         hwnd = GetWindow(hwnd, GW_HWNDNEXT)) {
+        if (hwnd == g_hwnd) {
+            return true;
+        }
+        if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) == taskbar) {
+            continue;
+        }
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == selfPid) {
+            continue;
+        }
+        RECT rect;
+        RECT intersection;
+        if (GetWindowRect(hwnd, &rect) &&
+            IntersectRect(&intersection, &rect, &glass)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Pure lock-free Win32 check (< 1us, zero Shell RPC / zero cross-thread stalls)
+bool IsFullscreenGameOnMonitor(HWND taskbar) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == taskbar || fg == g_hwnd || !IsWindowVisible(fg) || IsIconic(fg)) {
+        return false;
+    }
+
+    // Normal maximized apps (Chrome, Discord, VS Code, Explorer) always have WS_MAXIMIZE
+    if (IsZoomed(fg)) {
+        return false;
+    }
+
+    // Windowed apps with a standard or custom-frameless overlapped caption/sizing border
+    LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+    if ((style & WS_CAPTION) != 0) {
+        return false;
+    }
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid == GetCurrentProcessId()) {
+        return false;
+    }
+
+    wchar_t cls[64]{};
+    GetClassNameW(fg, cls, ARRAYSIZE(cls));
+    if (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0 ||
+        wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+        return false;
+    }
+
+    HMONITOR barMon = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+    if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != barMon) {
+        return false;
+    }
+
+    MONITORINFO mi{sizeof(mi)};
+    RECT fgRect{};
+    if (!GetMonitorInfoW(barMon, &mi) || !GetWindowRect(fg, &fgRect)) {
+        return false;
+    }
+
+    return fgRect.left <= mi.rcMonitor.left && fgRect.top <= mi.rcMonitor.top &&
+           fgRect.right >= mi.rcMonitor.right && fgRect.bottom >= mi.rcMonitor.bottom;
+}
+
+BOOL WINAPI SetWindowPos_Hook(HWND hWnd,
+                              HWND hWndInsertAfter,
+                              int X,
+                              int Y,
+                              int cx,
+                              int cy,
+                              UINT uFlags) {
+    if (g_stop.load(std::memory_order_relaxed)) {
+        return g_origSetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+    }
+
+    HWND taskbar = g_cachedTaskbar.load(std::memory_order_relaxed);
+    if (taskbar && hWnd == taskbar) {
+        // Intercept Windows trying to demote Shell_TrayWnd behind normal apps
+        if ((uFlags & SWP_NOZORDER) == 0 && hWndInsertAfter != HWND_TOPMOST) {
+            bool demoting =
+                (hWndInsertAfter == HWND_NOTOPMOST ||
+                 hWndInsertAfter == HWND_BOTTOM ||
+                 (hWndInsertAfter != HWND_TOP && IsWindow(hWndInsertAfter) &&
+                  !IsTopmost(hWndInsertAfter)));
+            if (demoting) {
+                if (IsFullscreenGameOnMonitor(taskbar)) {
+                    g_isFullscreenGame.store(true, std::memory_order_relaxed);
+                } else {
+                    g_isFullscreenGame.store(false, std::memory_order_relaxed);
+                    hWndInsertAfter = HWND_TOPMOST;
+                }
+            }
+        }
+
+        BOOL ret = g_origSetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+
+        // Wake the glass thread immediately (before DwmFlush) on every 144Hz slide step
+        if ((uFlags & SWP_NOMOVE) == 0 || (uFlags & SWP_NOZORDER) == 0) {
+            HWND notifyHwnd = g_atomicHwnd.load(std::memory_order_acquire);
+            if (notifyHwnd &&
+                !g_fastSlideQueued.exchange(true, std::memory_order_acq_rel)) {
+                PostMessageW(notifyHwnd, kMsgFastSlide, 0, 0);
+            }
+        }
+        return ret;
+    }
+
+    return g_origSetWindowPos(hWnd, hWndInsertAfter, X, Y, cx, cy, uFlags);
+}
+
+void PlaceGlassWindow(HWND taskbar, RECT const& glass, bool sizeChanged) {
+    constexpr UINT kBaseFlags =
+        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING;
+    if (!g_isFullscreenGame.load(std::memory_order_relaxed)) {
+        if (!IsTopmost(taskbar)) {
+            CallSetWindowPos(taskbar, HWND_TOPMOST, 0, 0, 0, 0,
+                             kBaseFlags | SWP_NOMOVE | SWP_NOSIZE |
+                                 SWP_NOREDRAW | SWP_ASYNCWINDOWPOS);
+        }
+        if (!IsTopmost(g_hwnd)) {
+            CallSetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             kBaseFlags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOREDRAW);
+        }
+    }
+    UINT flags = sizeChanged ? kBaseFlags : (kBaseFlags | SWP_NOSIZE);
+    if (IsGlassDirectlyBelowTaskbar(taskbar)) {
+        flags |= SWP_NOZORDER;
+    }
+    CallSetWindowPos(g_hwnd, taskbar, glass.left, glass.top,
+                     glass.right - glass.left, glass.bottom - glass.top, flags);
+    if (!IsWindowVisible(g_hwnd)) {
+        ShowWindow(g_hwnd, SW_SHOWNA);
+    }
+    g_lastPlacedGlass = glass;
+}
+
+void ArmSlideTracker() {
+    g_slideActiveUntilMs = GetTickCount64() + 350;
+    if (!g_slideTimerRunning && g_hwnd) {
+        SetTimer(g_hwnd, kSlideTimerId, kSlideTimerIntervalMs, nullptr);
+        g_slideTimerRunning = true;
+    }
+}
+
+void FastSyncSlide() {
+    if (g_stop || g_needRestart || g_settingsDirty || !g_hwnd ||
+        g_isFullscreenGame.load(std::memory_order_relaxed)) {
+        return;
+    }
+    HWND taskbar = FindTaskbarInThisProcess();
+    if (!taskbar || !IsWindowVisible(taskbar)) {
+        return;
+    }
+    Settings settings = GetSettings();
+    ShapeConfig shape;
+    RECT glass;
+    if (!ComputeShapeAndGlass(taskbar, settings, shape, glass)) {
+        return;
+    }
+    if (EqualRect(&glass, &g_lastPlacedGlass)) {
+        if (!IsTopmost(taskbar)) {
+            if (IsFullscreenGameOnMonitor(taskbar)) {
+                g_isFullscreenGame.store(true, std::memory_order_relaxed);
+                if (IsWindowVisible(g_hwnd)) {
+                    ShowWindow(g_hwnd, SW_HIDE);
+                }
+            } else {
+                PlaceGlassWindow(taskbar, glass, false);
+            }
+        }
+        return;
+    }
+
+    ArmSlideTracker();
+
+    int prevW = g_lastPlacedGlass.right - g_lastPlacedGlass.left;
+    int prevH = g_lastPlacedGlass.bottom - g_lastPlacedGlass.top;
+    bool sameSize =
+        (glass.right - glass.left == prevW) && (glass.bottom - glass.top == prevH);
+
+    // Move window FIRST (lock-free) so auto-hide never trails behind apps
+    if (sameSize && IsWindowVisible(g_hwnd)) {
+        PlaceGlassWindow(taskbar, glass, false);
+    } else if (prevW > 0 && prevH > 0 && IsWindowVisible(g_hwnd)) {
+        int cx = (glass.left + glass.right) / 2;
+        RECT tempGlass{cx - prevW / 2, glass.top, cx - prevW / 2 + prevW,
+                       glass.top + prevH};
+        PlaceGlassWindow(taskbar, tempGlass, false);
+        NotifyRenderThreadResize();
+    } else {
+        NotifyRenderThreadResize();
+    }
+
+    std::unique_lock lock(g_mutex, std::try_to_lock);
+    if (lock.owns_lock() && g_layoutValid && g_shape == shape) {
+        g_glassRect = glass;
+        if (glass.top < shape.monitor.bottom && g_stripValid) {
+            DrawLocked();
+        }
+    }
+}
+
+void Tick() {
+    if (g_stop) {
+        DestroyWindow(g_hwnd);
+        return;
+    }
+    g_settingsDirty = false;
+    Settings settings = GetSettings();
+    HWND taskbar = FindTaskbarInThisProcess();
+    UpdateTaskbarAffinity(taskbar, settings.excludeTaskbarFromCapture);
+
+    bool fullscreen = taskbar && IsFullscreenGameOnMonitor(taskbar);
+    g_isFullscreenGame.store(fullscreen, std::memory_order_relaxed);
+    if (fullscreen) {
+        if (IsTopmost(taskbar)) {
+            CallSetWindowPos(taskbar, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                                 SWP_NOSENDCHANGING | SWP_NOMOVE | SWP_NOSIZE |
+                                 SWP_NOREDRAW | SWP_ASYNCWINDOWPOS);
+        }
+        if (IsWindowVisible(g_hwnd)) {
+            ShowWindow(g_hwnd, SW_HIDE);
+        }
+        return;
+    }
+
+    if (g_needRestart.exchange(false)) {
+        StopCapture();
+        std::lock_guard lock(g_mutex);
+        ReleaseDevicesLocked();
+    }
+
+    ShapeConfig shape;
+    RECT glass{};
+    HMONITOR monitor = nullptr;
+    bool valid = taskbar && IsWindowVisible(taskbar) &&
+                 ComputeShapeAndGlass(taskbar, settings, shape, glass);
+    if (valid) {
+        monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
+    }
+    if (!valid) {
+        if (IsWindowVisible(g_hwnd)) {
+            ShowWindow(g_hwnd, SW_HIDE);
+        }
+        std::lock_guard lock(g_mutex);
+        g_layoutValid = false;
+        return;
+    }
+
+    bool restartCapture;
+    {
+        std::lock_guard lock(g_mutex);
+        if (!CreateDevicesLocked()) {
+            ReleaseDevicesLocked();
+            return;
+        }
+        restartCapture = !g_capturing || g_captureMonitor != monitor ||
+                         (g_layoutValid &&
+                          !EqualRect(&g_shape.monitor, &shape.monitor));
+    }
+    if (restartCapture) {
+        StopCapture();
+    }
+
+    bool shapeChanged = false;
+    bool posChanged = false;
+    bool recreateFramePool = false;
+    {
+        std::lock_guard lock(g_mutex);
+        if (restartCapture && !StartCaptureLocked(monitor)) {
+            return;
+        }
+        shapeChanged = !g_layoutValid || !(g_shape == shape);
+        posChanged = !g_layoutValid || !EqualRect(&g_glassRect, &glass);
+        if (shapeChanged) {
+            bool stripChanged = !g_layoutValid ||
+                                !EqualRect(&g_shape.strip, &shape.strip);
+            g_shape = shape;
+            g_glassRect = glass;
+            g_layoutValid = true;
+            g_shapeResourcesValid = false;
+            g_framePresentedForShape = false;
+            if (!EnsureSwapChainLocked(shape.glassW, shape.glassH) ||
+                !EnsureStripLocked(shape.strip.right - shape.strip.left,
+                                   shape.strip.bottom - shape.strip.top) ||
+                !EnsureShapeResourcesLocked()) {
+                g_layoutValid = false;
+                return;
+            }
+            if (stripChanged) {
+                g_stripValid = false;
+            }
+            // Pre-present even while parked off-screen so Frame 1 of slide is instant!
+            if (g_stripValid) {
+                DrawLocked();
+            } else if (!restartCapture && g_framePool) {
+                recreateFramePool = true;
+            }
+        } else if (posChanged) {
+            g_glassRect = glass;
+            if (g_stripValid &&
+                (glass.top < shape.monitor.bottom || !g_framePresentedForShape)) {
+                DrawLocked();
+            }
+        }
+    }
+
+    if (recreateFramePool) {
+        try {
+            g_framePool.Recreate(
+                g_captureDevice,
+                directx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
+                g_captureItem.Size());
+        } catch (...) {
+            g_needRestart = true;
+        }
+    }
+
+    if (shapeChanged || posChanged || !IsWindowVisible(g_hwnd) ||
+        !IsTopmost(taskbar) || !IsGlassBelowTaskbar(taskbar, glass)) {
+        PlaceGlassWindow(taskbar, glass, shapeChanged);
+    }
+}
+
+void CALLBACK OnWinEvent(HWINEVENTHOOK,
+                         DWORD event,
+                         HWND hwnd,
+                         LONG idObject,
+                         LONG idChild,
+                         DWORD,
+                         DWORD) {
+    if (event != EVENT_OBJECT_LOCATIONCHANGE || idObject != OBJID_WINDOW ||
+        idChild != CHILDID_SELF || !hwnd || hwnd == g_hwnd) {
+        return;
+    }
+    HWND taskbar = g_cachedTaskbar.load(std::memory_order_relaxed);
+    if (taskbar && (hwnd == taskbar || GetParent(hwnd) == taskbar)) {
+        FastSyncSlide();
+    }
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case kMsgFastSlide:
+            g_fastSlideQueued.store(false, std::memory_order_release);
+            FastSyncSlide();
+            return 0;
+        case kMsgAppBoundsChanged:
+            g_resizeQueued.store(false, std::memory_order_release);
+            Tick();
+            return 0;
+        case WM_TIMER:
+            if (wParam == kSlideTimerId) {
+                FastSyncSlide();
+                if (GetTickCount64() > g_slideActiveUntilMs) {
+                    KillTimer(hwnd, kSlideTimerId);
+                    g_slideTimerRunning = false;
+                }
+            } else if (wParam == kIdleTimerId) {
+                Tick();
+            }
+            return 0;
+        case WM_DISPLAYCHANGE:
+            g_needRestart = true;
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    if (g_shellHookMsg && message == g_shellHookMsg) {
+        TriggerFastAppCheck(1400);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void RequestBorderlessCapture() {
+    try {
+        auto operation = capture::GraphicsCaptureAccess::RequestAccessAsync(
+            capture::GraphicsCaptureAccessKind::Borderless);
+        if (operation.wait_for(std::chrono::seconds(5)) ==
+            winrt::Windows::Foundation::AsyncStatus::Completed) {
+            operation.GetResults();
+        } else {
+            operation.Cancel();
+        }
+    } catch (...) {
+    }
+}
+
+void ThreadMain() {
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (...) {
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    RequestBorderlessCapture();
+    ImmDisableIME(GetCurrentThreadId());
+
+    HINSTANCE instance = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&WndProc), &instance);
+
+    WNDCLASSEXW windowClass{sizeof(windowClass)};
+    windowClass.lpfnWndProc = WndProc;
+    windowClass.hInstance = instance;
+    windowClass.lpszClassName = kWindowClass;
+    RegisterClassExW(&windowClass);
+
+    if (!g_stop) {
+        g_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT |
+                WS_EX_NOREDIRECTIONBITMAP,
+            kWindowClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
+            instance, nullptr);
+    }
+
+    if (g_hwnd) {
+        g_atomicHwnd.store(g_hwnd, std::memory_order_release);
+        SetWindowDisplayAffinity(g_hwnd, WDA_EXCLUDEFROMCAPTURE);
+        g_shellHookMsg = RegisterWindowMessageW(L"SHELLHOOK");
+        RegisterShellHookWindow(g_hwnd);
+
+        Tick();
+        TriggerFastAppCheck(1500);
+        g_eventHook = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+            OnWinEvent, GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT);
+        SetTimer(g_hwnd, kIdleTimerId, kIdleTimerIntervalMs, nullptr);
+
+        MSG message;
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if (g_slideTimerRunning) {
+            KillTimer(g_hwnd, kSlideTimerId);
+            g_slideTimerRunning = false;
+        }
+        if (g_eventHook) {
+            UnhookWinEvent(g_eventHook);
+            g_eventHook = nullptr;
+        }
+        DeregisterShellHookWindow(g_hwnd);
+        g_atomicHwnd.store(nullptr, std::memory_order_release);
+        g_hwnd = nullptr;
+    }
+
+    StopCapture();
+    for (int i = 0; i < 200 && g_callbacksInFlight.load() > 0; ++i) {
+        Sleep(10);
+    }
+    UpdateTaskbarAffinity(nullptr, false);
+    {
+        std::lock_guard lock(g_mutex);
+        ReleaseDevicesLocked();
+    }
+    UnregisterClassW(kWindowClass, instance);
+    try {
+        winrt::uninit_apartment();
+    } catch (...) {
+    }
+}
+
+BOOL Wh_ModInit() {
+    Wh_SetFunctionHook(reinterpret_cast<void*>(::SetWindowPos),
+                       reinterpret_cast<void*>(SetWindowPos_Hook),
+                       reinterpret_cast<void**>(&g_origSetWindowPos));
+    g_uiaWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    LoadSettings();
+    g_thread = std::thread(ThreadMain);
+    g_uiaThread = std::thread(UiaThreadMain);
+    return TRUE;
+}
+
+void Wh_ModSettingsChanged() {
+    LoadSettings();
+}
+
+void Wh_ModUninit() {
+    g_stop = true;
+    if (g_uiaWakeEvent) {
+        SetEvent(g_uiaWakeEvent);
+    }
+    if (g_uiaThread.joinable()) {
+        g_uiaThread.join();
+    }
+    if (g_thread.joinable()) {
+        g_thread.join();
+    }
+    if (g_uiaWakeEvent) {
+        CloseHandle(g_uiaWakeEvent);
+        g_uiaWakeEvent = nullptr;
+    }
+}
